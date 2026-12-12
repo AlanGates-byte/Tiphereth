@@ -1,6 +1,6 @@
-id=gnu_android
-name=GNU-Android
-version=1.0.6-1
-versionCode=10005
+id=tiphereth
+name=Tiphereth
+version=1.0.9
+versionCode=10009
 author=AlanGates-byte & Astra
-description=AArch64 glibc and Android Bionic in a private mount namespace. Launch on demand with gnu-shell.
+description=AArch64 glibc and Android Bionic in a private mount namespace. Launch on demand with tiphereth-shell.
