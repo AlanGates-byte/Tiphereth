@@ -273,6 +273,4 @@ Tiphereth is an independent project and is not affiliated with Android, GNU, Arc
 
 **Tiphereth — Dual libc. One kernel.**
 
-*Face the Bionic, Build the glibc.*
-
 </div>
