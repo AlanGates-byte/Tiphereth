@@ -1,0 +1,343 @@
+#!/usr/bin/bash
+# makepkg-lite 0.2.0 — GNU/Android native package builder
+# PKGBUILD is executable code. Only build recipes and sources you trust.
+set -Ee -o pipefail
+export PATH="/usr/bin:/usr/sbin:/bin:/sbin:${PATH:-}:/system/bin"
+
+msg()  { printf '==> %s\n' "$*" >&2; }
+warn() { printf '==> WARNING: %s\n' "$*" >&2; }
+die()  { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+usage() {
+    cat <<'HELP'
+makepkg-lite 0.2.0 — GNU/Android
+Usage: makepkg-lite [options]
+  -p, --pkgbuild FILE  Recipe (default: ./PKGBUILD)
+  -o, --output DIR     Package destination (default: /data/local/tmp)
+  -j, --jobs N         Set MAKEFLAGS=-jN
+      --xz             Produce .pkg.tar.xz instead of .pkg.tar.zst
+      --zstd           Produce .pkg.tar.zst (default)
+  -f, --force          Replace an existing package
+      --nocheck        Skip check()
+      --skipchecksums  Skip source checksum verification (unsafe)
+      --skippgpcheck   Explicitly permit sources without PGP verification
+      --keep-build     Keep successful build directory (failures always kept)
+      --allow-root     Explicitly allow trusted recipes to execute as root
+  -h, --help           Show this help
+  -V, --version        Show version
+Environment: CARCH, MAKEFLAGS, CC, CXX, CFLAGS, CXXFLAGS, LDFLAGS.
+Supports a single static-version package, local/HTTP(S) and Git sources,
+architecture-specific arrays, hashes, noextract and basic PKGBUILD functions.
+Git: name::git+https://URL?signed#tag=VERSION (also branch, commit, HEAD).
+Git hashes use git archive; signed sources require --skippgpcheck.
+No dependency installation, other VCS, split packages or PGP verification.
+HELP
+}
+recipe=PKGBUILD; dest=''; jobs=''; compression=zst
+force=0; nocheck=0; skipchecksums=0; skippgp=0; keep=0; allowroot=0
+while (( $# )); do
+    case "$1" in
+        -p|--pkgbuild) (( $# >= 2 )) || die "$1 requires a value"; recipe=$2; shift ;;
+        -o|--output) (( $# >= 2 )) || die "$1 requires a value"; dest=$2; shift ;;
+        -j|--jobs) (( $# >= 2 )) || die "$1 requires a value"; jobs=$2; shift ;;
+        --xz) compression=xz ;;
+        --zstd) compression=zst ;;
+        -f|--force) force=1 ;;
+        --nocheck) nocheck=1 ;;
+        --skipchecksums) skipchecksums=1 ;;
+        --skippgpcheck) skippgp=1 ;;
+        --keep-build) keep=1 ;;
+        --allow-root) allowroot=1 ;;
+        -h|--help) usage; exit 0 ;;
+        -V|--version) printf 'makepkg-lite 0.2.0\n'; exit 0 ;;
+        *) die "Unknown option: $1" ;;
+    esac
+    shift
+done
+if (( EUID == 0 )); then
+    (( allowroot )) || die 'Refusing to build as root. Use --allow-root only for trusted recipes.'
+    warn 'Root build: PKGBUILD has real root access; pkgdir is NOT a sandbox.'
+fi
+if [[ -n $jobs ]]; then
+    [[ $jobs =~ ^[1-9][0-9]*$ ]] || die 'Invalid jobs count'
+    export MAKEFLAGS="-j$jobs"
+fi
+for cmd in realpath mkdir mktemp rm cp mv tar find sort du date uname; do
+    command -v "$cmd" >/dev/null || die "Missing tool: $cmd"
+done
+[[ $(tar --version) == *'GNU tar'* ]] || die 'GNU tar is required'
+case $compression in zst) compressor=zstd ;; xz) compressor=xz ;; esac
+command -v "$compressor" >/dev/null || die "Missing compressor: $compressor"
+[[ -f $recipe ]] || die "Recipe not found: $recipe"
+recipe=$(realpath -- "$recipe")
+startdir=${recipe%/*}; [[ -n $startdir ]] || startdir=/
+[[ -n $dest ]] || dest=/data/local/tmp
+mkdir -p -- "$dest"; dest=$(realpath -- "$dest")
+export CARCH=${CARCH:-$(uname -m)}
+[[ $CARCH =~ ^[a-zA-Z0-9_]+$ ]] || die 'Invalid CARCH'
+export startdir
+# Load the recipe from its own directory. Bash is deliberate, not /bin/sh.
+cd -- "$startdir"
+unset pkgname pkgbase pkgver pkgrel epoch pkgdesc url arch license groups depends makedepends checkdepends optdepends provides conflicts replaces backup source noextract install changelog validpgpkeys
+# shellcheck disable=SC1090
+source "$recipe"
+set -Ee -o pipefail
+[[ ${#pkgname[@]} == 1 ]] || die 'Exactly one pkgname is required; split packages are unsupported'
+[[ $pkgname =~ ^[a-zA-Z0-9_+][a-zA-Z0-9_+.\-]*$ ]] || die 'Invalid pkgname'
+pkgbase=${pkgbase:-$pkgname}
+[[ $pkgbase =~ ^[a-zA-Z0-9_+][a-zA-Z0-9_+.\-]*$ ]] || die 'Invalid pkgbase'
+[[ ${pkgver:-} =~ ^[a-zA-Z0-9_+.]+$ ]] || die 'Invalid or missing pkgver'
+[[ ${pkgrel:-} =~ ^[0-9]+(\.[0-9]+)?$ ]] || die 'Invalid or missing pkgrel'
+[[ ${epoch:-0} =~ ^[0-9]+$ ]] || die 'Invalid epoch'
+[[ ${#arch[@]} -gt 0 ]] || die 'Missing arch array'
+if declare -F pkgver >/dev/null; then die 'Dynamic pkgver() is not supported'; fi
+declare -F package >/dev/null || die 'Missing package()'
+pkgarch=''
+for a in "${arch[@]}"; do
+    case $a in any) pkgarch=any; break ;; "$CARCH") pkgarch=$CARCH ;; esac
+done
+[[ -n $pkgarch ]] || die "Package does not support $CARCH"
+version="$pkgver-$pkgrel"; [[ ${epoch:-0} =~ ^0+$ ]] || version="$epoch:$version"
+filename="$pkgname-$pkgver-$pkgrel-$pkgarch.pkg.tar.$compression"
+out="$dest/$filename"
+if [[ -e $out || -L $out ]]; then (( force )) || die "Package exists: $out (use --force)"; fi
+if (( ${#validpgpkeys[@]} && ! skippgp )); then die 'PGP verification unavailable; use --skippgpcheck only after independent verification'; fi
+# Fresh private build directories; no /tmp or fakeroot assumption.
+work=$(mktemp -d -- "$startdir/.makepkg-lite.XXXXXXXX")
+export srcdir="$work/src" pkgdir="$work/pkg"
+mkdir -p -- "$srcdir" "$pkgdir" "$work/downloads"
+partial=''
+cleanup() {
+    local status=$?
+    trap - EXIT
+    [[ -z $partial ]] || rm -f -- "$partial" || true
+    if (( status == 0 && ! keep )); then rm -rf -- "$work" || warn "Could not remove $work"
+    else msg "Build directory retained: $work"; fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+msg "Building $pkgname $version ($pkgarch)"
+# Common and architecture-specific source arrays have separate checksum arrays.
+declare -a files=()
+declare -A used_names=() git_refs=()
+# Parse both URL?signed#tag=... and URL#tag=...?signed.
+parse_git_source() {
+    local raw=$1 token tail
+    git_url=${raw#git+}; git_url=${git_url%%[?#]*}
+    git_query=''; git_fragment=''
+    tail=${raw#git+}; tail=${tail#"$git_url"}
+    while [[ -n $tail ]]; do
+        case $tail in
+            \?*) [[ -z $git_query ]] || die "Duplicate Git query: $raw"
+                tail=${tail:1}; token=${tail%%#*}
+                [[ -n $token ]] || die "Empty Git query: $raw"
+                git_query=$token; tail=${tail#"$token"} ;;
+            \#*) [[ -z $git_fragment ]] || die "Duplicate Git fragment: $raw"
+                tail=${tail:1}; token=${tail%%\?*}
+                [[ -n $token ]] || die "Empty Git fragment: $raw"
+                git_fragment=$token; tail=${tail#"$token"} ;;
+            *) die "Invalid Git source: $raw" ;;
+        esac
+    done
+    case $git_url in https://*|http://*|git://*|ssh://*|file://*) ;; *) die "Unsupported Git transport: $git_url" ;; esac
+    case $git_query in
+        '') ;;
+        signed) (( skippgp )) || die "Cannot verify Git signature: $raw (see --skippgpcheck)"
+                warn "Git signature verification skipped: $raw" ;;
+        *) die "Unsupported Git query: $git_query" ;;
+    esac
+    case $git_fragment in
+        '') git_ref=HEAD ;;
+        tag=?*) git_ref="refs/tags/${git_fragment#tag=}" ;;
+        branch=?*) git_ref="refs/heads/${git_fragment#branch=}" ;;
+        commit=?*) git_ref=${git_fragment#commit=}
+            [[ $git_ref =~ ^[a-fA-F0-9]{4,64}$ ]] || die "Invalid Git commit hash: $git_ref" ;;
+        *) die "Unsupported Git fragment: $git_fragment" ;;
+    esac
+}
+fetch_git_source() {
+    local name=$1 path=$2 commit
+    command -v git >/dev/null || die 'git is required for Git sources'
+    msg "Cloning Git source $name"
+    git clone --mirror -- "$git_url" "$path"
+    commit=$(git -C "$path" rev-parse --verify --end-of-options "${git_ref}^{commit}") || die "Git ref not found: $git_ref ($name)"
+    git_refs[$name]=$commit
+    msg "Git source $name: $commit"
+}
+collect_sources() {
+    local suffix=$1 listname="source$1" i entry uri name path algo sumname hash actual verified is_git alias git_url git_query git_fragment git_ref
+    local -n sources="$listname"
+    local -a algorithms=(sha256 sha512 b2 sha384 sha224 sha1 md5)
+    # Check all supplied checksum arrays for the correct length.
+    if (( ! skipchecksums )); then
+        for algo in "${algorithms[@]}"; do
+            sumname="${algo}sums$suffix"
+            if declare -p "$sumname" >/dev/null 2>&1; then
+                local -n sums="$sumname"
+                (( ${#sums[@]} == ${#sources[@]} )) || die "$sumname length does not match $listname"
+                unset -n sums
+            fi
+        done
+    fi
+    for i in "${!sources[@]}"; do
+        entry=${sources[i]}; uri=$entry; alias=''; is_git=0
+        if [[ $entry == *::* ]]; then alias=${entry%%::*}; uri=${entry#*::}; fi
+        case $uri in
+            git+*|git://*)
+                is_git=1; parse_git_source "$uri"
+                name=${git_url%/}; name=${name##*/}; name=${name%.git} ;;
+            *) name=${uri%%\?*}; name=${name##*/} ;;
+        esac
+        if [[ $entry == *::* ]]; then name=$alias; fi
+        [[ -n $name && $name != . && $name != .. && $name != */* && $name != *$'\n'* && $name != *$'\r'* ]] || die "Invalid source filename: $name"
+        [[ ! ${used_names[$name]+yes} ]] || die "Duplicate source filename: $name"
+        used_names[$name]=1
+        case $name in *.sig|*.asc) (( skippgp )) || die "Cannot verify PGP source $name (see --skippgpcheck)" ;; esac
+        path="$work/downloads/$name"
+        case $uri in
+            git+*|git://*) fetch_git_source "$name" "$path" ;;
+            http://*|https://*)
+                command -v curl >/dev/null || die 'curl is required for remote sources'
+                msg "Downloading $name"
+                curl --fail --location --retry 3 --connect-timeout 15 --proto '=http,https' --proto-redir '=http,https' --output "$path" -- "$uri" ;;
+            *://*|svn+*|hg+*|bzr+*|fossil+*) die "Unsupported source: $uri" ;;
+            *)
+                [[ $uri != /* ]] || die 'Local sources must be relative to the recipe directory'
+                [[ -f $startdir/$uri ]] || die "Local source not found: $uri"
+                cp -L -- "$startdir/$uri" "$path" ;;
+        esac
+        if (( skipchecksums )); then warn "Checksum verification disabled: $name"
+        else
+            verified=0
+            for algo in "${algorithms[@]}"; do
+                sumname="${algo}sums$suffix"
+                if declare -p "$sumname" >/dev/null 2>&1; then
+                    local -n sums="$sumname"
+                    hash=${sums[i]}; unset -n sums
+                    if [[ $hash == SKIP ]]; then warn "$sumname: SKIP for $name"; verified=1; continue; fi
+                    [[ $hash =~ ^[a-fA-F0-9]+$ ]] || die "Invalid $sumname hash: $name"
+                    command -v "${algo}sum" >/dev/null || die "Missing hash tool: ${algo}sum"
+                    if (( is_git )); then
+                        # Match makepkg's deterministic Git archive checksum.
+                        actual=$(git -c core.abbrev=no -C "$path" archive --format=tar "${git_refs[$name]}" | "${algo}sum") || die "Cannot hash Git source: $name"
+                    else
+                        actual=$("${algo}sum" < "$path")
+                    fi
+                    actual=${actual%% *}
+                    [[ ${actual,,} == "${hash,,}" ]] || die "$sumname mismatch: $name"
+                    verified=1
+                fi
+            done
+            (( verified )) || die "No checksum supplied for $name (or use --skipchecksums)"
+        fi
+        files+=("$name")
+    done
+}
+collect_sources ''
+collect_sources "_$CARCH"
+# Copy every source first, then unpack archives. Recipes and archives are trusted.
+for name in "${files[@]}"; do
+    if [[ ! ${git_refs[$name]+yes} ]]; then
+        cp -- "$work/downloads/$name" "$srcdir/$name"
+    fi
+done
+for name in "${files[@]}"; do
+    skip=0
+    for item in "${noextract[@]}"; do if [[ $item == "$name" ]]; then skip=1; break; fi; done
+    if [[ ${git_refs[$name]+yes} ]]; then
+        if (( skip )); then
+            # Keep an unextracted bare repository accessible to the recipe.
+            cp -a -- "$work/downloads/$name" "$srcdir/$name"
+        else
+            msg "Checking out Git source $name"
+            git clone --no-checkout -- "$work/downloads/$name" "$srcdir/$name"
+            git -C "$srcdir/$name" checkout -B makepkg "${git_refs[$name]}"
+        fi
+        continue
+    fi
+    (( skip == 0 )) || continue
+    case $name in
+        *.tar|*.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar.bz2|*.tbz|*.tbz2|*.tar.zst|*.tzst|*.tar.lzma)
+            msg "Extracting $name"
+            tar --extract --file "$work/downloads/$name" --directory "$srcdir" --no-same-owner --no-same-permissions ;;
+        *.zip)
+            command -v unzip >/dev/null || die 'unzip is required for ZIP sources'
+            msg "Extracting $name"; unzip -oq "$work/downloads/$name" -d "$srcdir" ;;
+        *.gz|*.xz|*.bz2|*.zst)
+            case $name in *.gz) dec=gzip ;; *.xz) dec=xz ;; *.bz2) dec=bzip2 ;; *.zst) dec=zstd ;; esac
+            command -v "$dec" >/dev/null || die "Missing decompressor: $dec"
+            target="$srcdir/${name%.*}"
+            [[ ! -e $target && ! -L $target ]] || die "Extraction target exists: $target"
+            "$dec" -dc -- "$work/downloads/$name" > "$target" ;;
+    esac
+done
+run_stage() {
+    local stage=$1
+    if declare -F "$stage" >/dev/null; then
+        msg "Running $stage()"
+        ( cd -- "$srcdir"; "$stage" )
+    fi
+}
+run_stage prepare
+run_stage build
+if (( ! nocheck )); then run_stage check; else msg 'Skipping check()'; fi
+run_stage package
+[[ -n $(find "$pkgdir" -mindepth 1 -print -quit) ]] || die 'package() produced no files'
+# Preserve install/changelog metadata only; never execute install hooks.
+for item in .PKGINFO .INSTALL .CHANGELOG .BUILDINFO .MTREE; do
+    [[ ! -e $pkgdir/$item && ! -L $pkgdir/$item ]] || die "Reserved package entry already exists: $item"
+done
+if [[ -n ${install:-} ]]; then cp -- "$startdir/$install" "$pkgdir/.INSTALL"; warn '.INSTALL included; makepkg-lite does not execute hooks'; fi
+if [[ -n ${changelog:-} ]]; then cp -- "$startdir/$changelog" "$pkgdir/.CHANGELOG"; fi
+while IFS= read -r -d '' item; do
+    case ${item##*/} in usr|etc|var|.INSTALL|.CHANGELOG) ;; *) warn "Top-level entry ${item##*/}: check that your GNU/Android installer supports it" ;; esac
+done < <(find "$pkgdir" -mindepth 1 -maxdepth 1 -print0)
+size=$(du -sb -- "$pkgdir"); size=${size%%$'\t'*}
+# Values in .PKGINFO are line-based, never allow embedded newlines.
+field() {
+    [[ $2 != *$'\n'* && $2 != *$'\r'* ]] || die "Multiline metadata: $1"
+    printf '%s = %s\n' "$1" "$2"
+}
+array_fields() {
+    local key=$1 array=$2 value
+    local -n values="$array"
+    for value in "${values[@]}"; do field "$key" "$value"; done
+}
+{
+    printf '# Generated by makepkg-lite 0.2.0\n'
+    field pkgname "$pkgname"
+    field pkgbase "$pkgbase"
+    field pkgver "$version"
+    field pkgdesc "${pkgdesc:-}"
+    field url "${url:-}"
+    field builddate "$(date +%s)"
+    field packager "${PACKAGER:-GNU/Android}"
+    field size "$size"
+    field arch "$pkgarch"
+    field xdata 'pkgtype=pkg'
+    for pair in 'license:license' 'group:groups' 'depend:depends' 'makedepend:makedepends' 'checkdepend:checkdepends' 'optdepend:optdepends' 'provides:provides' 'conflict:conflicts' 'replaces:replaces' 'backup:backup'; do
+        key=${pair%%:*}; arr=${pair#*:}
+        array_fields "$key" "$arr"
+        array_fields "$key" "${arr}_$CARCH"
+    done
+} > "$pkgdir/.PKGINFO"
+# Tar member names have no ./ prefix; keep symlinks, modes and root ownership.
+# Compress into a temporary output file and publish only on success.
+partial=$(mktemp -- "$dest/.makepkg-lite-output.XXXXXXXX")
+msg "Creating $filename"
+(
+    cd -- "$pkgdir"
+    find . -mindepth 1 -maxdepth 1 -printf '%f\0' | LC_ALL=C sort -z |
+        tar --create --file=- --format=posix --owner=0 --group=0 --numeric-owner --null --verbatim-files-from --files-from=-
+) | if [[ $compression == zst ]]; then zstd -q -T2 -3 -c; else xz -T2 -6 -c; fi > "$partial"
+chmod 644 -- "$partial"
+if (( force )); then mv -fT -- "$partial" "$out"
+else
+    # Do not overwrite a package produced by a concurrent build.
+    mv -nT -- "$partial" "$out"
+    [[ ! -e $partial ]] || die "Cannot publish $out: destination already exists"
+fi
+partial=''
+msg "Finished: $out"
+printf '%s\n' "$out"

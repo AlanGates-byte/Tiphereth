@@ -1,9 +1,9 @@
 #!/system/bin/sh
 # GNU/Android overlay package installer; trusted archives only.
 set -eu
-MODULES=${GNU_ANDROID_MODULE:-/data/adb/modules/gnu_android}
-STAGING=${GNU_ANDROID_STAGING:-/data/local/tmp}
-TOOLS=${GNU_ANDROID_TOOLBIN:-/usr/bin}
+MODULES=${TIPHERETH_MODULE:-/data/adb/modules/tiphereth}
+STAGING=${TIPHERETH_STAGING:-/data/local/tmp}
+TOOLS=${TIPHERETH_TOOLBIN:-/usr/bin}
 PATH="$TOOLS:$PATH"; export PATH
 umask 077
 [ "$(id -u)" = 0 ] || { echo 'Root required' >&2; exit 1; }
@@ -95,7 +95,7 @@ mv -fT -- "$WORK/versions" "$OLD"
 mv -fT -- "$WORK/names.sorted" "$MODULES/installed.txt"
 echo 'Installation completed.'
 # Keep original downloads by default for verification/recovery. Set
-# GNU_ANDROID_CLEAN=1 to remove only archives used in a successful batch.
-if [ "${GNU_ANDROID_CLEAN:-0}" = 1 ]; then
+# TIPHERETH_CLEAN=1 to remove only archives used in a successful batch.
+if [ "${TIPHERETH_CLEAN:-0}" = 1 ]; then
     while IFS= read -r PKG; do rm -f -- "$PKG"; done < "$WORK/archives"
 fi

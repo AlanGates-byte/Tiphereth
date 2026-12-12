@@ -1,0 +1,571 @@
+#!/usr/bin/python3
+"""Tiphereth systemctl: restricted unit interpreter and SysV dispatcher."""
+import ctypes
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import shlex
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VERSION = '0.3.2 (Tiphereth)'
+NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*\Z')
+TOKEN = re.compile(r'[A-Za-z0-9_./:@,+\-=]+\Z')
+ENV = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:@,+\-=]*\Z')
+UNIT_DIRS = tuple(map(Path, ('/etc/systemd/system','/run/systemd/system','/usr/local/lib/systemd/system','/usr/lib/systemd/system','/lib/systemd/system')))
+INIT_DIR = Path('/etc/init.d')
+ENABLED = Path('/etc/tiphereth/systemctl-enabled')
+STATE = Path('/run/tiphereth-systemctl')
+LEGACY = Path('/run/tiphereth-sdt')
+PATH = '/usr/bin:/usr/sbin:/bin:/sbin:/system/bin'
+ACTIONS = ('start','stop','restart','status','is-active','enable','disable','is-enabled','--check','--translate')
+
+
+def present(p):
+    return p.exists() or p.is_symlink()
+
+
+def resolve(value):
+    explicit = '/' in value
+    if explicit:
+        p = Path(value).absolute()
+        if p.parent == INIT_DIR:
+            kind, name = 'sysv', p.name
+        else:
+            kind, name = 'unit', p.stem
+            if p.suffix != '.service':
+                raise ValueError('expected .service or /etc/init.d/NAME')
+    else:
+        name = value.removesuffix('.service')
+        p = next((d / (name+'.service') for d in UNIT_DIRS if present(d/(name+'.service'))), None) if NAME.fullmatch(name) else None
+        kind = 'unit' if p is not None else 'sysv'
+        if p is None:
+            p = INIT_DIR / name
+    if not NAME.fullmatch(name):
+        raise ValueError('invalid or template unit name')
+    if p.resolve() == Path('/dev/null'):
+        raise ValueError(f'unit is masked: {name}')
+    if not p.is_file():
+        raise ValueError(f'unit not found: {value}')
+    if kind == 'sysv':
+        if not os.access(p, os.X_OK):
+            raise ValueError(f'init.d script not executable: {p}')
+        return kind, name, p
+    if p.is_symlink() and p.resolve().name != p.name:
+        raise ValueError(f'unit alias unsupported: {p.name}')
+    prefixes = [p.name+'.d','service.d']
+    parts = name.split('-')
+    prefixes += ['-'.join(parts[:i])+'-.service.d' for i in range(1,len(parts))]
+    for d in dict.fromkeys((p.parent,*UNIT_DIRS)):
+        for prefix in prefixes:
+            if any((d/prefix).glob('*.conf')):
+                raise ValueError(f'drop-ins unsupported: {d/prefix}')
+    return kind, name, p
+
+
+def seconds(val):
+    m = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ms|s|sec|min)?', val)
+    if not m:
+        raise ValueError('unsupported time value: '+val)
+    n = float(m[1])*{'ms':.001,'s':1,'sec':1,'min':60,None:1}[m[2]]
+    if not 0 < n <= 3600:
+        raise ValueError('time must be >0 and <=3600s')
+    return n
+
+
+def parse(path):
+    section, data, env = '', {}, {}
+    wanted = False
+    allowed = {'Type','ExecStart','WorkingDirectory','Environment','User','Group','PIDFile','NotifyAccess','Restart','RestartSec','TimeoutStartSec','TimeoutStopSec'}
+    for no, raw in enumerate(path.read_text(encoding='utf-8').splitlines(),1):
+        line = raw.strip()
+        if not line or line.startswith(('#',';')): continue
+        if line in ('[Unit]','[Service]','[Install]'):
+            section = line[1:-1]; continue
+        k, sep, v = line.partition('='); k,v=k.strip(),v.strip()
+        if not sep or not section or line.endswith('\\'):
+            raise ValueError(f'line {no}: unsupported syntax')
+        if section == 'Unit' and k in ('Description','Documentation'): continue
+        if section == 'Install' and k == 'WantedBy' and v == 'multi-user.target':
+            wanted=True; continue
+        if section != 'Service' or k not in allowed:
+            raise ValueError(f'line {no}: unsupported directive [{section}] {k}')
+        if k == 'Environment':
+            if not v: env.clear(); continue
+            for item in v.split():
+                if not ENV.fullmatch(item): raise ValueError(f'line {no}: unsupported Environment syntax')
+                a,b=item.split('=',1)
+                if a in ('NOTIFY_SOCKET','LISTEN_FDS','LISTEN_PID','WATCHDOG_USEC','WATCHDOG_PID'):
+                    raise ValueError(f'line {no}: reserved Environment variable')
+                env[a]=b
+        elif k in data:
+            raise ValueError(f'line {no}: repeated directive {k}')
+        else: data[k]=v
+    typ=data.get('Type','simple')
+    if typ not in ('simple','exec','forking','notify'):
+        raise ValueError('unsupported Type='+typ)
+    args=data.get('ExecStart','').split()
+    if not args or not args[0].startswith('/') or any(not TOKEN.fullmatch(a) for a in args):
+        raise ValueError('ExecStart requires absolute path and literal unquoted arguments')
+    cwd=data.get('WorkingDirectory','/')
+    if not cwd.startswith('/') or not TOKEN.fullmatch(cwd): raise ValueError('invalid WorkingDirectory')
+    restart=data.get('Restart','no')
+    if restart not in ('no','always','on-failure'): raise ValueError('unsupported Restart='+restart)
+    pidfile=data.get('PIDFile')
+    if typ=='forking':
+        if not pidfile or not pidfile.startswith('/run/') or not TOKEN.fullmatch(pidfile) or '..' in Path(pidfile).parts:
+            raise ValueError('Type=forking requires PIDFile= under private /run')
+    elif pidfile: raise ValueError('PIDFile only supported for Type=forking')
+    if 'NotifyAccess' in data and (typ!='notify' or data['NotifyAccess']!='main'):
+        raise ValueError('only NotifyAccess=main with Type=notify supported')
+    for k in ('User','Group'):
+        if k in data and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',data[k]): raise ValueError('invalid '+k)
+    return dict(type=typ,args=args,cwd=cwd,env=env,user=data.get('User','root'),group=data.get('Group'),pidfile=pidfile,restart=restart,delay=seconds(data.get('RestartSec','100ms')),start_timeout=seconds(data.get('TimeoutStartSec','90s')),stop_timeout=seconds(data.get('TimeoutStopSec','90s')),wanted=wanted)
+
+
+def namespace(pid='self'):
+    return os.readlink(f'/proc/{pid}/ns/mnt')
+
+
+def secure_dir(p):
+    p.mkdir(mode=0o700,parents=True,exist_ok=True)
+    s=p.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != 0 or stat.S_IMODE(s.st_mode)!=0o700:
+        raise ValueError(f'unsafe directory (requires root:0700): {p}')
+
+
+def guard():
+    if os.geteuid()!=0: raise ValueError('root required')
+    ns=namespace()
+    if ns==namespace(1): raise ValueError('refusing to run in PID 1 mount namespace')
+    # Require a private tmpfs mount at /run (not merely a bind of Android /run).
+    rows=[r.split(' - ',1) for r in Path('/proc/self/mountinfo').read_text().splitlines()]
+    mounts=[(a.split(),b.split()) for a,b in rows if a.split()[4]=='/run']
+    if len(mounts)!=1 or mounts[0][1][0]!='tmpfs' or mounts[0][0][3]!='/' or any(x.startswith(('shared:','master:')) for x in mounts[0][0][6:]):
+        raise ValueError('/run must be a separately mounted private tmpfs')
+    try:
+        host=os.stat('/proc/1/root/run'); own=os.stat('/run')
+        if (host.st_dev,host.st_ino)==(own.st_dev,own.st_ino): raise ValueError('refusing shared host /run')
+    except FileNotFoundError: pass
+    secure_dir(STATE)
+    # The same private /run must never be operated by two mount namespaces.
+    marker=STATE/'namespace'
+    try:
+        fd=os.open(marker,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w') as f: f.write(ns)
+    except FileExistsError:
+        if marker.is_symlink() or marker.read_text()!=ns: raise ValueError('runtime belongs to another mount namespace')
+    if not hasattr(os,'pidfd_open') or not hasattr(signal,'pidfd_send_signal'):
+        raise ValueError('Python pidfd support required')
+    return ns
+
+
+def ident(pid):
+    try:
+        raw=Path(f'/proc/{pid}/stat').read_text(); a=raw[raw.rfind(')')+2:].split()
+        if a[0] in ('Z','X'): return None
+        return {'pid':pid,'start':int(a[19]),'ns':namespace(pid)}
+    except (OSError,ValueError,IndexError): return None
+
+
+def open_identity(info):
+    if not info or info['pid']<=1 or info['ns']!=namespace(): return None
+    try: fd=os.pidfd_open(info['pid'])
+    except ProcessLookupError: return None
+    if ident(info['pid'])!=info:
+        os.close(fd); return None
+    return fd
+
+
+def alive(info):
+    fd=open_identity(info)
+    if fd is None: return False
+    os.close(fd); return True
+
+
+def send(info,sig):
+    fd=open_identity(info)
+    if fd is None: return False
+    try: signal.pidfd_send_signal(fd,sig); return True
+    except ProcessLookupError: return False
+    finally: os.close(fd)
+
+
+def write_state(name,obj):
+    p=STATE/(name+'.json'); temp=STATE/(name+'.tmp')
+    with open(temp,'w') as f: json.dump(obj,f)
+    os.replace(temp,p)
+
+
+def read_state(name):
+    try: return json.loads((STATE/(name+'.json')).read_text())
+    except FileNotFoundError: return {}
+
+
+def lock(name):
+    fd=os.open(STATE/(name+'.lock'),os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    fcntl.flock(fd,fcntl.LOCK_EX)
+    return fd
+
+
+def credentials(cfg):
+    u=cfg['user']; account=pwd.getpwuid(int(u)) if u.isdecimal() else pwd.getpwnam(u)
+    g=cfg['group']; gid=(int(g) if g.isdecimal() else grp.getgrnam(g).gr_gid) if g else account.pw_gid
+    groups=os.getgrouplist(account.pw_name,gid) if account.pw_uid else [gid]
+    return account,gid,groups
+
+
+def descendant(pid,ancestor):
+    seen=set()
+    while pid>1 and pid not in seen:
+        if pid==ancestor: return True
+        seen.add(pid)
+        try:
+            r=Path(f'/proc/{pid}/stat').read_text(); pid=int(r[r.rfind(')')+2:].split()[1])
+        except (OSError,ValueError,IndexError): return False
+    return False
+
+
+def children():
+    # Supervisor is a single-threaded child subreaper; enumerate only its own children.
+    p=Path(f'/proc/self/task/{os.getpid()}/children')
+    try: return [int(x) for x in p.read_text().split()]
+    except FileNotFoundError:
+        result=[]
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdecimal(): continue
+            try:
+                raw=(entry/'stat').read_text(); a=raw[raw.rfind(')')+2:].split()
+                if int(a[1])==os.getpid(): result.append(int(entry.name))
+            except (OSError,ValueError,IndexError): continue
+        return result
+
+
+def reap():
+    while True:
+        try:
+            pid,_=os.waitpid(-1,os.WNOHANG)
+            if pid==0: break
+        except ChildProcessError: break
+
+
+def cleanup(timeout):
+    # Signal only verified descendants; newly orphaned descendants are adopted here.
+    deadline=time.monotonic()+timeout
+    terminated=set()
+    while True:
+        reap(); remaining=children()
+        if not remaining: return True
+        ids=[ident(p) for p in remaining if descendant(p,os.getpid())]
+        ids=[i for i in ids if i]
+        for i in ids:
+            if not descendant(i['pid'],os.getpid()): continue
+            key=(i['pid'],i['start'])
+            if time.monotonic()>=deadline: send(i,signal.SIGKILL)
+            elif key not in terminated:
+                send(i,signal.SIGTERM); terminated.add(key)
+        if time.monotonic()>deadline+2: return False
+        time.sleep(.05)
+
+
+def pid_from_file(path,uid):
+    # Do not follow daemon-controlled symlinks; verify target is our descendant as well.
+    p=Path(path)
+    if p.resolve()!=p: raise ValueError('PIDFile symlink unsupported')
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,'r') as f:
+        s=os.fstat(f.fileno())
+        if not stat.S_ISREG(s.st_mode) or s.st_uid not in (0,uid) or s.st_mode&0o022: raise ValueError('unsafe PIDFile')
+        v=f.read(128).strip()
+    if not v.isdecimal() or not descendant(int(v),os.getpid()) or int(v)==os.getpid(): raise ValueError('PIDFile is not a supervised descendant')
+    i=ident(int(v))
+    if not i or i['ns']!=namespace(): raise ValueError('PIDFile process not in this mount namespace')
+    return i
+
+
+def supervise(name,cfg):
+    me=ident(os.getpid()); stopping=False; main=None
+    def onstop(*_):
+        nonlocal stopping; stopping=True
+    signal.signal(signal.SIGTERM,onstop); signal.signal(signal.SIGINT,onstop)
+    libc=ctypes.CDLL(None,use_errno=True)
+    if libc.prctl(36,1,0,0,0)!=0: raise OSError(ctypes.get_errno(),'PR_SET_CHILD_SUBREAPER failed')
+    def state(phase, **extra): write_state(name,dict(supervisor=me,phase=phase,main=main,stop_timeout=cfg['stop_timeout'],**extra))
+    state('starting')
+    try:
+        account,gid,groups=credentials(cfg)
+        env={'PATH':PATH,'HOME':account.pw_dir,'USER':account.pw_name,'LOGNAME':account.pw_name,'LANG':'C.UTF-8'}; env.update(cfg['env'])
+        failures=[]
+        while not stopping:
+            main=None; state('starting'); sock=None; proc=None; code=1; reason=''
+            try:
+                if cfg['type']=='forking' and present(Path(cfg['pidfile'])): raise ValueError('PIDFile already exists; inspect stale file before start')
+                runenv=env.copy()
+                if cfg['type']=='notify':
+                    sock=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+                    sock.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+                    address='tiphereth.'+os.urandom(16).hex()
+                    sock.bind('\0'+address); sock.settimeout(.1); runenv['NOTIFY_SOCKET']='@'+address
+                proc=subprocess.Popen(cfg['args'],cwd=cfg['cwd'],env=runenv,stdin=subprocess.DEVNULL,start_new_session=True,user=account.pw_uid,group=gid,extra_groups=groups)
+                main=ident(proc.pid)
+                deadline=time.monotonic()+cfg['start_timeout']
+                if cfg['type']=='notify':
+                    ready=False
+                    while not stopping and time.monotonic()<deadline and proc.poll() is None:
+                        try: msg,anc,flags,_=sock.recvmsg(8192,socket.CMSG_SPACE(struct.calcsize('3i')))
+                        except socket.timeout: continue
+                        if flags & (socket.MSG_TRUNC|socket.MSG_CTRUNC): continue
+                        for level,kind,payload in anc:
+                            if level==socket.SOL_SOCKET and kind==socket.SCM_CREDENTIALS:
+                                pid,uid,_=struct.unpack('3i',payload[:struct.calcsize('3i')])
+                                if pid==proc.pid and uid==account.pw_uid and b'READY=1' in msg.splitlines(): ready=True
+                        if ready: break
+                    if not ready: raise ValueError('READY=1 not received from main process')
+                elif cfg['type']=='forking':
+                    while not stopping and time.monotonic()<deadline and proc.poll() is None: time.sleep(.05)
+                    if proc.poll()!=0: raise ValueError('forking parent failed or timed out')
+                    main=None
+                    while not stopping and time.monotonic()<deadline:
+                        try: main=pid_from_file(cfg['pidfile'],account.pw_uid); break
+                        except FileNotFoundError: time.sleep(.05)
+                    if not main: raise ValueError('PIDFile not ready')
+                if not stopping:
+                    if not alive(main): raise ValueError('main process exited during startup')
+                    state('active')
+                    while not stopping:
+                        if cfg['type']=='forking':
+                            try:
+                                p,w=os.waitpid(main['pid'],os.WNOHANG)
+                                if p: code=os.waitstatus_to_exitcode(w); break
+                            except ChildProcessError:
+                                if not alive(main): code=1; break
+                        else:
+                            result=proc.poll()
+                            if result is not None: code=result; break
+                        if sock:
+                            try: sock.recv(8192,socket.MSG_DONTWAIT)
+                            except (BlockingIOError,socket.timeout): pass
+                        time.sleep(.1)
+            except (OSError,ValueError,KeyError) as e:
+                reason=str(e); print(reason,file=sys.stderr,flush=True)
+            finally:
+                if sock: sock.close()
+                cleanup_ok = cleanup(cfg['stop_timeout'])
+            if not cleanup_ok:
+                state('failed',error='descendants remain after stop')
+                return 1
+            if stopping: break
+            if cfg['restart']=='no' or (cfg['restart']=='on-failure' and code==0):
+                state('inactive' if code==0 else 'failed',error=reason or f'exit status {code}'); return int(code!=0)
+            now=time.monotonic(); failures=[t for t in failures if now-t<10]; failures.append(now)
+            if len(failures)>=5: state('failed',error='restart rate limit (5 exits / 10s)'); return 1
+            state('restarting',error=reason or f'exit status {code}')
+            end=now+cfg['delay']
+            while not stopping and time.monotonic()<end: time.sleep(.05)
+        state('inactive'); return 0
+    except (OSError,ValueError,KeyError) as e:
+        cleanup(2); state('failed',error=str(e)); return 1
+
+
+def unit_action(action,name,cfg):
+    ns=namespace(); nsid=ns.removeprefix('mnt:[').removesuffix(']')
+    if present(LEGACY/(nsid+'.'+name+'.pid')): raise ValueError('legacy v0.2 pidfile exists; stop old service with v0.2 first')
+    fd=lock(name)
+    try:
+        old=read_state(name); sup=old.get('supervisor')
+        if action in ('status','is-active'):
+            phase=old.get('phase','inactive')
+            if phase in ('active','starting','restarting') and not alive(sup): phase='failed'
+            if phase=='active' and not alive(old.get('main')): phase='failed'
+            if action=='status':
+                print(f'{name}: {phase}'+(f" (PID {old['main']['pid']})" if phase=='active' else ''))
+                if old.get('error'): print(old['error'])
+            else: print(phase)
+            return 0 if phase=='active' else 3
+        if action in ('stop','restart'):
+            if alive(sup):
+                send(sup,signal.SIGTERM)
+                deadline=time.monotonic()+old.get('stop_timeout',cfg['stop_timeout'])+3
+                while alive(sup) and time.monotonic()<deadline: time.sleep(.05)
+                if alive(sup): raise ValueError('supervisor did not stop; no blind kill performed')
+            old=read_state(name)
+            if alive(old.get('main')): raise ValueError('orphaned main process; inspect manually')
+            if action=='stop': return 0
+        if alive(sup) and action=='start':
+            if old.get('phase')=='active' and alive(old.get('main')): return 0
+            raise ValueError('supervisor exists but service is not active')
+        if alive(read_state(name).get('main')): raise ValueError('orphaned main process; inspect manually')
+        credentials(cfg)
+        if not Path(cfg['args'][0]).is_file() or not os.access(cfg['args'][0],os.X_OK): raise ValueError('ExecStart executable missing')
+        # Detach manager from terminal and lock; it retains the caller's mount namespace.
+        (STATE/(name+'.json')).unlink(missing_ok=True)
+        with open(STATE/(name+'.log'),'ab',buffering=0) as log:
+            worker=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'__supervise',name,json.dumps(cfg)],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True,close_fds=True)
+        deadline=time.monotonic()+cfg['start_timeout']+1
+        while time.monotonic()<deadline:
+            s=read_state(name)
+            if s.get('phase')=='active' and alive(s.get('main')): return 0
+            if s.get('phase')=='failed' or worker.poll() is not None:
+                raise ValueError(s.get('error') or f'service failed; see {STATE/name}.log')
+            time.sleep(.05)
+        send(ident(worker.pid),signal.SIGTERM)
+        raise ValueError('startup timed out')
+    finally: os.close(fd)
+
+
+def sysv_action(action,name,path):
+    nsid=namespace().removeprefix('mnt:[').removesuffix(']')
+    if present(LEGACY/(nsid+'.'+name+'.pid')): raise ValueError('legacy v0.2 pidfile exists; stop old service first')
+    fd=lock(name)
+    try:
+        previous=read_state(name)
+        if alive(previous.get('supervisor')) or alive(previous.get('main')): raise ValueError('native unit supervisor already exists; stop it first')
+        print('systemctl: warning: trusted init.d script runs directly; no PID/cgroup isolation',file=sys.stderr)
+        r=subprocess.run([str(path),'status' if action=='is-active' else action],cwd='/',env={'PATH':PATH,'HOME':'/root','LANG':'C.UTF-8'},stdout=subprocess.DEVNULL if action=='is-active' else None)
+        if action=='is-active': print('active' if r.returncode==0 else 'inactive' if r.returncode==3 else 'unknown')
+        return r.returncode if r.returncode>=0 else 128-r.returncode
+    finally: os.close(fd)
+
+
+def registry(action,name,kind,path,cfg):
+    secure_dir(ENABLED)
+    p=ENABLED/name
+    if action=='is-enabled':
+        result=p.is_file(); print('enabled' if result else 'disabled'); return 0 if result else 1
+    if action=='disable': p.unlink(missing_ok=True); return 0
+    if kind=='unit' and not cfg['wanted']: raise ValueError('enable requires WantedBy=multi-user.target')
+    # Explicit arbitrary paths are not boot registrations; resolve by normal name at startup.
+    if resolve(name)!=(kind,name,path): raise ValueError('enable requires standard search path and selected backend')
+    fd=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_TRUNC,0o600)
+    with os.fdopen(fd,'w') as f: f.write(kind+'\n')
+    return 0
+
+
+def listing(command, all_units=False, failed_only=False, no_header=False):
+    # Read-only discovery: never execute SysV scripts or create runtime state.
+    found = {}
+    for directory in UNIT_DIRS:
+        for path in sorted(directory.glob('*.service')):
+            if NAME.fullmatch(path.stem):
+                found.setdefault(path.stem, ('unit', path))
+    for path in sorted(INIT_DIR.glob('*')):
+        if NAME.fullmatch(path.name) and path.is_file() and os.access(path, os.X_OK):
+            found.setdefault(path.name, ('sysv', path))
+    runtime = {}
+    marker = STATE / 'namespace'
+    try:
+        if not STATE.is_symlink() and not marker.is_symlink() and marker.read_text() == namespace():
+            for path in sorted(STATE.glob('*.json')):
+                if not NAME.fullmatch(path.stem) or path.is_symlink(): continue
+                try:
+                    obj = read_state(path.stem)
+                    if isinstance(obj, dict): runtime[path.stem] = obj
+                except (OSError, ValueError): continue
+    except FileNotFoundError:
+        pass
+    rows = []
+    for name in sorted(set(found) | (set(runtime) if command == 'list-units' else set())):
+        kind, path = found.get(name, ('unit', None))
+        masked = path is not None and path.resolve() == Path('/dev/null')
+        label = name + '.service'
+        backend = 'sysv' if kind == 'sysv' else 'unit'
+        if command == 'list-unit-files':
+            if masked: state = 'masked'
+            elif not path.is_file(): state = 'bad'
+            else:
+                entry = ENABLED / name
+                try:
+                    state = ('enabled' if not entry.is_symlink() and entry.read_text().strip() == kind else 'unknown')
+                except FileNotFoundError: state = 'disabled'
+                except OSError: state = 'unknown'
+            rows.append((label, state, backend))
+            continue
+        old = runtime.get(name)
+        load = 'masked' if masked else 'not-found' if path is None else 'unverified'
+        active, sub = 'unknown', 'untracked'
+        if old is not None:
+            if path is not None and not masked and kind == 'unit': load = 'loaded'
+            phase = old.get('phase', 'inactive')
+            try:
+                if phase in ('active','starting','restarting') and not alive(old.get('supervisor')): phase = 'failed'
+                if phase == 'active' and not alive(old.get('main')): phase = 'failed'
+            except (OSError, ValueError, KeyError, TypeError): phase = 'unknown'
+            active, sub = {'active':('active','running'), 'starting':('activating','start'), 'restarting':('activating','auto-restart'), 'failed':('failed','failed'), 'inactive':('inactive','dead')}.get(phase, ('unknown','unknown'))
+        if failed_only and active != 'failed': continue
+        if not all_units and active not in ('active','activating','failed'): continue
+        rows.append((label, load, active, sub, backend))
+    headers = ('UNIT FILE','STATE','BACKEND') if command == 'list-unit-files' else ('UNIT','LOAD','ACTIVE','SUB','BACKEND')
+    widths = [max([len(h)] + [len(row[i]) for row in rows]) for i,h in enumerate(headers)]
+    def line(row):
+        return '  '.join(v.ljust(widths[i]) for i,v in enumerate(row)).rstrip()
+    if not no_header: print(line(headers))
+    for row in rows: print(line(row))
+    if not no_header:
+        print(f'\n{len(rows)} '+('unit files' if command == 'list-unit-files' else 'units')+' listed.')
+    return 0
+
+
+def listing_args(argv):
+    # Only explicitly supported listing options; never swallow unknown actions.
+    command = None
+    all_units = failed = no_header = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]; i += 1
+        if arg in ('list-units','list-unit-files') and command is None: command = arg
+        elif arg in ('--all','-a'): all_units = True
+        elif arg == '--failed': failed = True
+        elif arg == '--no-legend': no_header = True
+        elif arg == '--no-pager': pass  # This implementation never invokes a pager.
+        elif arg == '--type=service': pass
+        elif arg in ('--type','-t') and i < len(argv) and argv[i] == 'service': i += 1
+        else: return None
+    command = command or 'list-units'
+    if command == 'list-unit-files' and failed: return None
+    return command, all_units, failed, no_header
+
+
+def main(argv):
+    query = listing_args(argv)
+    if query is not None: return listing(*query)
+    if argv==['--version']: print('systemctl '+VERSION); return 0
+    if argv in (['--help'],['-h']):
+        print('Usage: systemctl [list-units] [--all|--failed] [--no-pager]\n       systemctl list-unit-files\n       systemctl ACTION UNIT\nActions: '+', '.join(ACTIONS)+'\n       systemctl start-enabled\nUnit files take precedence over /etc/init.d; unsupported directives fail closed.'); return 0
+    if len(argv)==3 and argv[0]=='__supervise':
+        guard()
+        if not NAME.fullmatch(argv[1]): raise ValueError('invalid name')
+        return supervise(argv[1],json.loads(argv[2]))
+    if argv==['start-enabled']:
+        guard(); secure_dir(ENABLED); rc=0
+        for p in sorted(ENABLED.iterdir()):
+            if not NAME.fullmatch(p.name) or p.is_symlink() or not p.is_file(): continue
+            try:
+                if resolve(p.name)[0]!=p.read_text().strip(): raise ValueError('backend changed; re-enable explicitly')
+                rc=max(rc,main(['start',p.name]))
+            except (OSError,ValueError,KeyError) as e: print(f'{p.name}: {e}',file=sys.stderr); rc=1
+        return rc
+    if len(argv)!=2 or argv[0] not in ACTIONS:
+        print('undefined action',file=sys.stderr); return 2
+    action,value=argv; kind,name,path=resolve(value); cfg=parse(path) if kind=='unit' else None
+    if action=='--check': print(f'{name}: {kind} backend (syntax only)'); return 0
+    if action=='--translate':
+        # Inspection wrapper, not a standalone translated SysV implementation.
+        print('#!/usr/bin/bash\nexec /usr/bin/systemctl "$1" '+shlex.quote(str(path))); return 0
+    guard()
+    if action in ('enable','disable','is-enabled'): return registry(action,name,kind,path,cfg)
+    return unit_action(action,name,cfg) if kind=='unit' else sysv_action(action,name,path)
+
+
+if __name__=='__main__':
+    try: sys.exit(main(sys.argv[1:]))
+    except (OSError,ValueError,KeyError) as exc:
+        print(f'systemctl: {exc}',file=sys.stderr); sys.exit(1)

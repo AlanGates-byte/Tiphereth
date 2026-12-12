@@ -2,24 +2,25 @@
 
 case ${1-} in
     -h|--help)
-        printf '%s\n' 'Usage: gnu-shell [--check | -- COMMAND [ARG ...]]'
+        printf '%s\n' 'Usage: tiphereth [--check | -- COMMAND [ARG ...]]'
         exit 0
         ;;
     --check|--) ;;
     '') [ "$#" -eq 0 ] || exit 2 ;;
-    *) printf '%s\n' 'gnu-shell: use -- before the command' >&2; exit 2 ;;
+    *) printf '%s\n' 'tiphereth: use -- before the command' >&2; exit 2 ;;
 esac
 
 if { [ "${1-}" = --check ] && [ "$#" -ne 1 ]; } ||
    { [ "${1-}" = -- ] && [ "$#" -lt 2 ]; }; then
-    printf '%s\n' 'Usage: gnu-shell [--check | -- COMMAND [ARG ...]]' >&2
+    printf '%s\n' 'Usage: tiphereth [--check | -- COMMAND [ARG ...]]' >&2
     exit 2
 fi
 
 unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
 export PATH=/system/bin:/system/xbin
+export HOME=/usr/home
 
-fail() { printf 'gnu-shell: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'tiphereth: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" = 0 ] || fail 'start this command from an authorized root shell'
 MODDIR=$(CDPATH= cd -P "${0%/*}" && pwd -P) || fail 'cannot resolve the module directory'
@@ -28,10 +29,10 @@ MODDIR=$(CDPATH= cd -P "${0%/*}" && pwd -P) || fail 'cannot resolve the module d
 for BB in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
     if [ -x "$BB" ]; then
         CALLER_NS=$("$BB" readlink /proc/self/ns/mnt) || fail 'cannot read the caller mount namespace'
-        if [ -f /.gnu-android-session ]; then
+        if [ -f /.tiphereth-session ]; then
             {
                 IFS= read -r saved_ns && IFS= read -r bin
-            } < /.gnu-android-session || fail 'invalid session marker'
+            } < /.tiphereth-session || fail 'invalid session marker'
             if [ "$CALLER_NS" = "$saved_ns" ]; then
                 case "$bin" in
                     /data/adb/ksu/bin|"$MODDIR/runtime/bin"|"$MODDIR/usr/bin")

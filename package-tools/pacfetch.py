@@ -8,7 +8,7 @@ from urllib.parse import quote, urlsplit
 DEFAULT = 'https://cdnmirror.com/archlinuxarm'
 DEFAULT_SOURCES = Path('/etc/pacfetch/sources.list')
 LOCAL_SOURCES = Path(__file__).resolve().with_name('sources.list')
-DEFAULT_SKIP = Path('/data/adb/modules/gnu_android/installed.txt')
+DEFAULT_SKIP = Path('/data/adb/modules/tiphereth/installed.txt')
 DEFAULT_VERSIONS = Path('/usr/var/lib/pacfetch/installed.tsv')
 
 def curl(url, target):

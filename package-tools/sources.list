@@ -1,0 +1,9 @@
+# pacfetch mirror list
+# One HTTPS mirror base per line, in priority order.
+# Do not append /aarch64/core or a repository name.
+# Lines starting with # are disabled. Inline comments are supported.
+
+# https://cdnmirror.com/archlinuxarm
+# Add additional trusted Arch Linux ARM mirrors below.
+# https://mirror.example.org/archlinuxarm
+https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm

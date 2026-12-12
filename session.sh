@@ -5,9 +5,9 @@ BB=$1
 BIN=$2
 CALLER_NS=$3
 shift 3
-fail() { printf 'gnu-shell: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'tiphereth: %s\n' "$*" >&2; exit 1; }
 
-export PATH="/system/bin:/usr/bin:$BIN:/system/xbin"
+export PATH="/usr/bin:$BIN:/system/bin:/system/xbin:/data/adb/ksu/bin/"
 if [ "${1-}" = --check ]; then
     /system/bin/sh -c 'printf "%s\n" "Android shell: OK"' || fail 'Android shell failed'
     if [ -x /system/bin/getenforce ]; then
@@ -19,7 +19,7 @@ if [ "${1-}" = --check ]; then
     printf 'GNU binaries: %s\n' "$BIN"
     "/lib/ld-linux-aarch64.so.1" --version || fail 'glibc loader failed'
     GETCONF=/usr/bin/getconf
-    if [ ! -x "$GETCONF" ] || [ "$GETCONF" -ef /.gnu-android-system/bin/getconf ]; then
+    if [ ! -x "$GETCONF" ] || [ "$GETCONF" -ef /.tiphereth-system/bin/getconf ]; then
         GETCONF="$BIN/getconf"
     fi
     if [ "$BIN" = "${0%/*}/usr/bin" ] && [ ! -e "$GETCONF" ]; then
@@ -40,4 +40,5 @@ if [ "${1-}" = -- ]; then
     shift
     exec "$@"
 fi
-exec /system/bin/sh -i
+cd "$HOME" || exit 1
+exec /usr/bin/sudo -i

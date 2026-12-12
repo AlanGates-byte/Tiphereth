@@ -1,9 +1,9 @@
 #!/system/bin/sh
 
 # The launcher passes these arguments across unshare(2).
-fail() { printf 'gnu-shell: %s\n' "$*" >&2; exit 1; }
+fail() { printf 'tiphereth: %s\n' "$*" >&2; exit 1; }
 
-[ "$#" -ge 3 ] || fail 'start the session with gnu-shell'
+[ "$#" -ge 3 ] || fail 'start the session with tiphereth'
 BB=$1
 MODDIR=$2
 CALLER_NS=$3
@@ -18,7 +18,7 @@ KSU_BASE=/data/adb/ksu
 LOADER=ld-linux-aarch64.so.1
 
 [ -d "$WORK" ] || fail 'module workspace is missing'
-for path in /lib /usr /.gnu-android-system /.gnu-old-root /.gnu-android-session; do
+for path in /lib /usr /.tiphereth-system /.tiphereth-old-root /.tiphereth-session; do
     if [ -e "$path" ] || [ -L "$path" ]; then
         fail "the original root already has $path"
     fi
@@ -109,16 +109,21 @@ PLAN=$(printf '%s\n' "$PLAN" | "$BB" sort -n) || fail 'cannot sort Android mount
 EXTRA="$WORK/extra"
 LOWER="$WORK/lower"
 MERGED="$WORK/merged"
-"$BB" mkdir -p "$EXTRA/etc" "$EXTRA/.gnu-android-system" "$EXTRA/usr" "$EXTRA/.gnu-old-root" "$LOWER" "$MERGED" ||
+"$BB" mkdir -p "$EXTRA/etc" "$EXTRA/.tiphereth-system" "$EXTRA/usr" "$EXTRA/.tiphereth-old-root" "$LOWER" "$MERGED" ||
     fail 'cannot create overlay directories'
 
 "$BB" ln -s system/bin "$EXTRA/bin" || fail 'cannot create /bin alias'
 "$BB" ln -s usr/lib "$EXTRA/lib" || fail 'cannot create /lib alias'
 "$BB" ln -s usr/var "$EXTRA/var" ||
     fail 'cannot create /var alias'
-
+"$BB" ln -s usr/home "$EXTRA/home" ||
+    fail 'cannot create /home alias'
+"$BB" ln -s usr/lib "$EXTRA/lib64" ||
+    fail 'cannot create /lib64 alias'
+"$BB" ln -s usr/master "$EXTRA/master" ||
+    fail 'cannot create /master alias'
 # The read-only session marker lets descendants reuse this exact namespace.
-printf '%s\n%s\n' "$NS" "$BIN" > "$EXTRA/.gnu-android-session" || fail 'cannot record the session'
+printf '%s\n%s\n' "$NS" "$BIN" > "$EXTRA/.tiphereth-session" || fail 'cannot record the session'
 
 ORIGINAL_CWD=$(pwd -P) || ORIGINAL_CWD=/
 "$BB" mount -o bind / "$LOWER" || fail 'cannot bind the Android root'
@@ -143,10 +148,10 @@ MOUNTS
 # Keep a live copy of the Android bin mount tree, including manager-provided
 # file mounts. Relative symlinks in that tree still resolve against the real
 # Android bin directory. The GNU layer supplies executables at their usual names.
-ANDROID_BIN=/.gnu-android-system/bin
+ANDROID_BIN=/.tiphereth-system/bin
 [ ! -L "$MERGED/system" ] && [ ! -L "$MERGED/system/bin" ] && [ -d "$MERGED/system/bin" ] ||
     fail 'expected a physical /system/bin directory on Android'
-"$BB" mount -o rbind /system "$MERGED/.gnu-android-system" || fail 'cannot retain Android binaries'
+"$BB" mount -o rbind /system "$MERGED/.tiphereth-system" || fail 'cannot retain Android binaries'
 FALLBACK="$WORK/android-commands"
 GUARDS="$WORK/shell-commands"
 "$BB" mkdir "$FALLBACK" "$GUARDS" || fail 'cannot prepare command directories'
@@ -164,17 +169,28 @@ for name in sh mksh toybox linker linker64 su; do
         "$BB" ln -s "$ANDROID_BIN/$name" "$GUARDS/$name" || fail "cannot preserve Android $name"
     fi
 done
+
 "$BB" mount -o bind "$MODDIR/usr" "$MERGED/usr" ||
     fail 'cannot bind /usr'
+
+"$BB" mount -o remount,bind,rw,suid,nodev,noatime "$MODDIR/usr" "$MERGED/usr" ||
+    fail 'cannot enable suid on /usr'
 
 if [ "$RUNTIME" != "$MODDIR" ]; then
     "$BB" mount -o bind "$LIB" "$MERGED/usr/lib" ||
         fail 'cannot mount the glibc runtime'
 fi
+
 cd "$MERGED" || fail 'cannot enter the new root'
-"$BB" pivot_root . .gnu-old-root || fail 'pivot_root failed'
+"$BB" pivot_root . .tiphereth-old-root || fail 'pivot_root failed'
 cd / || fail 'cannot enter / after pivot_root'
-"$BB" umount -l /.gnu-old-root || fail 'cannot detach the old root'
+"$BB" umount -l /.tiphereth-old-root || fail 'cannot detach the old root'
 cd "$ORIGINAL_CWD" 2>/dev/null || cd / || fail 'cannot restore working directory'
 
+"$BB" mkdir -p /dev/shm ||
+    fail 'cannot create /dev/shm'
+
+"$BB" mount -t tmpfs -o mode=1777,nosuid,nodev,noexec tmpfs /dev/shm ||
+    fail 'cannot mount /dev/shm'
+    
 exec /system/bin/sh "$MODDIR/session.sh" "$BB" "$BIN" "$CALLER_NS" "$@"

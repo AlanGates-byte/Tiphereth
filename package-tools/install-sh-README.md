@@ -40,7 +40,7 @@ python3 pacfetch.py git
 ```
 
 Review the selected packages and verify their authenticity before installing. Back up the module and make sure the staging directory is clean and contains no mounts.
-You may run "mkdir /data/local/tmp/gnu-rootfs” before your first run.
+You may run ”mkdir /data/local/tmp/gnu-rootfs” before your first run.
 
 Run the installer from the directory containing the downloaded archives:
 
